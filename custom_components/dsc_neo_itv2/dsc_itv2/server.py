@@ -250,18 +250,20 @@ class ITv2Server:
         self._stopped.set()
         # Wake the connections() iterator
         await self._connection_queue.put(_SENTINEL_END)
-        # Stop accepting new sockets
-        if self._server is not None:
-            self._server.close()
-            with contextlib.suppress(Exception):
-                await self._server.wait_closed()
-            self._server = None
-        # Close all live connections
+        # Stop accepting new sockets before closing established clients.
+        server = self._server
+        if server is not None:
+            server.close()
+        # wait_closed() also waits for active clients, so close them first.
         live = list(self._connections)
         for conn in live:
             with contextlib.suppress(Exception):
                 await conn.close()
         self._connections.clear()
+        if server is not None:
+            with contextlib.suppress(Exception):
+                await server.wait_closed()
+            self._server = None
         _LOGGER.info("ITv2 server stopped")
 
     async def connections(self) -> AsyncIterator[ITv2Connection]:
