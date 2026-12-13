@@ -301,8 +301,14 @@ class DscNeoCoordinator:
         self._spawn(self._accept_loop(), name="dsc-accept")
         self._stop_event_unsub = self.hass.bus.async_listen_once(
             EVENT_HOMEASSISTANT_STOP,
-            lambda _e: self.hass.async_create_task(self.async_stop()),
+            self._async_on_ha_stop,
         )
+
+    async def _async_on_ha_stop(self, _event: Any) -> None:
+        """Run cleanup on Home Assistant's event loop during shutdown."""
+        # The one-time listener has already removed itself.
+        self._stop_event_unsub = None
+        await self.async_stop()
 
     async def async_stop(self) -> None:
         if self._stop_event_unsub is not None:
@@ -646,8 +652,37 @@ class DscNeoCoordinator:
                 except Exception:  # pragma: no cover (best-effort)
                     _LOGGER.debug("Heartbeat send failed", exc_info=True)
                     return
+                # Reconcile cached Trouble and other reported partition flags
+                # using the panel's supported read-only status request.
+                if self._active_conn is conn:
+                    for partition_no in sorted(self.partitions):
+                        if self.is_partition_enabled(partition_no):
+                            await self._refresh_partition_status(conn, partition_no)
+                            await asyncio.sleep(0.10)
         except asyncio.CancelledError:
             raise
+
+    async def _refresh_partition_status(
+        self, conn: ITv2Connection, partition_no: int, delay: float = 0.0,
+    ) -> None:
+        """Read authoritative partition status; never assume trouble cleared."""
+        if delay:
+            await asyncio.sleep(delay)
+        if (self._active_conn is not conn or not conn.is_open
+                or self.connection_state != CONN_STATE_CONNECTED):
+            return
+        try:
+            await conn.send_message(
+                CommandRequestMessage(
+                    command_sequence=0,
+                    request=ModulePartitionStatus(partition=partition_no),
+                )
+            )
+        except Exception:  # pragma: no cover (best-effort)
+            _LOGGER.debug(
+                "Partition %d reconciliation request failed", partition_no,
+                exc_info=True,
+            )
 
     async def _initial_state_pull(self, conn: ITv2Connection) -> None:
         """Proactively request system state after handshake completes.
@@ -1290,12 +1325,14 @@ class DscNeoCoordinator:
         if isinstance(msg, NotificationExitDelay):
             part = self._touch_partition(msg.partition)
             part.is_exit_delay = bool(msg.delay_flags & 0x80)
-            part.exit_delay_seconds = msg.duration_in_seconds
+            part.exit_delay_seconds = msg.duration_in_seconds if part.is_exit_delay else 0
             self._send_partition_signal(part.number); return
         if isinstance(msg, NotificationEntryDelay):
             part = self._touch_partition(msg.partition)
-            part.is_entry_delay = bool(msg.delay_flags & 0x80)
-            part.entry_delay_seconds = msg.duration_in_seconds
+            # Entry-delay notifications can carry a positive duration without
+            # the exit-delay active bit (observed on the HS2032/TL280).
+            part.is_entry_delay = msg.duration_in_seconds > 0
+            part.entry_delay_seconds = msg.duration_in_seconds if part.is_entry_delay else 0
             self._send_partition_signal(part.number); return
         if isinstance(msg, NotificationLabelText):
             self._update_labels(msg); return
@@ -1494,6 +1531,11 @@ class DscNeoCoordinator:
         if msg.arm_mode == int(ArmingMode.Disarm):
             part.is_armed = False
             part.arming_mode = int(ArmingMode.Disarm)
+            # A cancelled exit delay may not produce a final delay notification.
+            part.is_exit_delay = False
+            part.exit_delay_seconds = 0
+            part.is_entry_delay = False
+            part.entry_delay_seconds = 0
             self._fire_event(EVENT_DISARM, {
                 "partition": msg.partition,
                 "user_id": msg.user_id,
@@ -1522,6 +1564,14 @@ class DscNeoCoordinator:
                 "method": msg.method,
             })
         self._send_partition_signal(part.number)
+        # A status read after the transition reconciles Trouble even if a
+        # separate trouble-restored notification was missed.
+        conn = self._active_conn
+        if conn is not None and conn.is_open:
+            self._spawn(
+                self._refresh_partition_status(conn, part.number, delay=1.0),
+                name=f"dsc-reconcile-partition-{part.number}",
+            )
 
     @callback
     def _update_zones(self, msg: ModuleZoneStatus) -> None:
@@ -1587,6 +1637,12 @@ class DscNeoCoordinator:
         part.is_exit_delay  = bool(s1 & 0x20)
         part.is_entry_delay = bool(s1 & 0x40)
         part.is_quick_exit  = bool(s1 & 0x80)
+        # A fresh status snapshot can confirm a delay has ended even
+        # when the corresponding final countdown notification is absent.
+        if not part.is_exit_delay:
+            part.exit_delay_seconds = 0
+        if not part.is_entry_delay:
+            part.entry_delay_seconds = 0
 
         # Status2 - pure flag byte (NeoHub PartitionStatus2)
         part.is_in_alarm           = bool(s2 & 0x01)
