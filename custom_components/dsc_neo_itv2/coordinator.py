@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -101,7 +101,9 @@ from .storage import CachedPanelConfig, PanelConfigStore
 from .zone_definitions import is_fire_zone
 
 _LOGGER = logging.getLogger(__name__)
-
+# How long async_stop waits for cancelled background tasks before moving
+# on to close the panel server. Keeps HA shutdown bounded.
+STOP_TASKS_TIMEOUT = 5.0
 
 @dataclass
 class ZoneState:
@@ -300,28 +302,39 @@ class DscNeoCoordinator:
         )
         self._spawn(self._accept_loop(), name="dsc-accept")
         self._stop_event_unsub = self.hass.bus.async_listen_once(
-            EVENT_HOMEASSISTANT_STOP,
-            lambda _e: self.hass.async_create_task(self.async_stop()),
+            EVENT_HOMEASSISTANT_STOP, self._async_on_hass_stop,
         )
+
+    async def _async_on_hass_stop(self, _event: Event) -> None:
+        self._stop_event_unsub = None
+        await self.async_stop()
 
     async def async_stop(self) -> None:
         if self._stop_event_unsub is not None:
             self._stop_event_unsub()
             self._stop_event_unsub = None
-        for task in list(self._tasks):
+        _LOGGER.debug("Stopping DSC Neo coordinator (%d tasks)", len(self._tasks))
+        tasks = list(self._tasks)
+        for task in tasks:
             task.cancel()
-        for task in list(self._tasks):
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        if tasks:
+            # Bounded: a task stuck in cleanup must not block HA shutdown.
+            _done, pending = await asyncio.wait(tasks, timeout=STOP_TASKS_TIMEOUT)
+            if pending:
+                _LOGGER.warning(
+                    "Tasks still running after %.0fs at shutdown: %s",
+                    STOP_TASKS_TIMEOUT,
+                    ", ".join(t.get_name() for t in pending),
+                )
         self._tasks.clear()
         if self._server is not None:
             await self._server.stop()
             self._server = None
+        _LOGGER.debug("DSC Neo coordinator stopped")
         self._active_conn = None
         self._update_connection_state(CONN_STATE_DISCONNECTED)
         # Drop any open Repairs prompts - they're stale once we unload.
         clear_all_trouble_issues(self.hass, self.entry_id)
-
     # ---- send API ----
 
     async def async_arm_partition(
