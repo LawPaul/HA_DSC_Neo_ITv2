@@ -9,7 +9,6 @@ One instance per HA config entry (one panel).
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from dataclasses import dataclass
 import datetime as _dt
 import logging
