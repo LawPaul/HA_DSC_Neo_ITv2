@@ -50,7 +50,10 @@ return a single fixed :class:`ConnectionSettings`.
 
 _READ_CHUNK = 4096
 _SENTINEL_END: object = object()
-
+# Upper bound for each shutdown step (polite close of one connection,
+# then the listener's wait_closed) so an unresponsive panel can't stall
+# Home Assistant's shutdown.
+_CONN_CLOSE_TIMEOUT = 5.0
 
 class ITv2Connection:
     """One live ITv2 conversation with a single panel.
@@ -132,6 +135,21 @@ class ITv2Connection:
             if self._pump_task is not None:
                 with contextlib.suppress(asyncio.CancelledError):
                     await self._pump_task
+
+    def abort(self) -> None:
+        """Drop the socket immediately, without the End_Session goodbye.
+
+        Last resort for shutdown when :meth:`close` did not finish in
+        time. Safe to call on an already-closed connection.
+        """
+        if not self._closed.is_set():
+            self._closed.set()
+            self._events.put_nowait(_SENTINEL_END)
+        transport = self._writer.transport
+        if not transport.is_closing():
+            transport.abort()
+        if self._pump_task is not None and not self._pump_task.done():
+            self._pump_task.cancel()
 
     # ---- internal ----
 
@@ -251,17 +269,24 @@ class ITv2Server:
         # Wake the connections() iterator
         await self._connection_queue.put(_SENTINEL_END)
         # Stop accepting new sockets
-        if self._server is not None:
-            self._server.close()
+        server, self._server = self._server, None
+        if server is not None:
+            server.close()
+        # Close live connections BEFORE wait_closed(): since Python 3.12,
+        # Server.wait_closed() also waits for every accepted client socket
+        # to close, so waiting first deadlocks while a panel is connected
+        # (seen as HA shutdown hanging on async_stop).
+        for conn in list(self._connections):
             with contextlib.suppress(Exception):
-                await self._server.wait_closed()
-            self._server = None
-        # Close all live connections
-        live = list(self._connections)
-        for conn in live:
-            with contextlib.suppress(Exception):
-                await conn.close()
+                async with asyncio.timeout(_CONN_CLOSE_TIMEOUT):
+                    await conn.close()
+            # A peer that ignored the polite close must not block shutdown.
+            conn.abort()
         self._connections.clear()
+        if server is not None:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_CONN_CLOSE_TIMEOUT):
+                    await server.wait_closed()
         _LOGGER.info("ITv2 server stopped")
 
     async def connections(self) -> AsyncIterator[ITv2Connection]:
